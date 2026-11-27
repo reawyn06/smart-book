@@ -36,5 +36,8 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    if user.is_active is False:
+        raise HTTPException(status_code=403, detail="Tài khoản đã bị khóa.")
+
     access_token = security.create_access_token(data={"sub": user.email})
     return {"access_token": access_token, "token_type": "bearer"}

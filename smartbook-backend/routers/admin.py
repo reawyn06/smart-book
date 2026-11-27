@@ -1,10 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
+import logging
+from threading import Lock
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import requests
 from bs4 import BeautifulSoup
 from typing import List
 import models, schemas, security
-from database import get_db
+from database import SessionLocal, get_db
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 
@@ -20,7 +25,7 @@ def search_google_books(keyword: str, max_results: int = 5):
     """Tìm sách từ Google Books API để chuẩn bị Import"""
     url = "https://www.googleapis.com/books/v1/volumes"
     params = {"q": keyword, "maxResults": max_results, "key": security.GOOGLE_API_KEY}
-    response = requests.get(url, params=params)
+    response = requests.get(url, params=params, timeout=12)
 
     if response.status_code != 200:
         raise HTTPException(status_code=400, detail="Lỗi khi gọi Google Books API.")
@@ -64,7 +69,8 @@ def import_book_from_google(
 
     response = requests.get(
         url,
-        params={"key": security.GOOGLE_API_KEY}
+        params={"key": security.GOOGLE_API_KEY},
+        timeout=12,
     )
 
     if response.status_code != 200:
@@ -95,7 +101,8 @@ def import_book_from_google(
                 "q": f'intitle:"{title}"',
                 "maxResults": 5,
                 "key": security.GOOGLE_API_KEY
-            }
+            },
+            timeout=12,
         )
 
         if search_response.status_code == 200:
@@ -128,7 +135,10 @@ def import_book_from_google(
         categories=categories_str,
         description=volume_info.get("description"),
         cover_url=volume_info.get("imageLinks", {}).get("thumbnail"),
-        content_url=None
+        content_url=None,
+        price=0.0,
+        is_free=True
+
     )
 
     db.add(new_book)
@@ -146,15 +156,63 @@ def sync_book_content_from_gutenberg(book_id: str, gutenberg_id: int, db: Sessio
 
     html_url = f"https://www.gutenberg.org/cache/epub/{gutenberg_id}/pg{gutenberg_id}-images.html"
     headers = {"User-Agent": "Mozilla/5.0"}
-    response = requests.head(html_url, headers=headers)
-
-    if response.status_code != 200:
-        raise HTTPException(status_code=400, detail="Mã Gutenberg ID không hợp lệ hoặc không có bản HTML.")
+    candidates = (html_url, html_url.replace("www.gutenberg.org", "gutenberg.pglaf.org", 1))
+    for candidate in candidates:
+        try:
+            with requests.get(candidate, headers=headers, stream=True, timeout=8) as response:
+                if response.ok and response.headers.get("content-type", "").startswith("text/html"):
+                    break
+        except requests.RequestException:
+            continue
+    else:
+        raise HTTPException(status_code=400, detail="Mã Gutenberg không hợp lệ hoặc chưa tải được bản HTML.")
 
     book.content_url = html_url
     db.commit()
     db.refresh(book)
     return book
+
+
+_index_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smartbook-index")
+_index_jobs: dict[str, dict] = {}
+_index_lock = Lock()
+_log = logging.getLogger(__name__)
+
+
+def _run_index_job(book_id: str):
+    with _index_lock:
+        _index_jobs[book_id] = {"state": "running"}
+    try:
+        with SessionLocal() as db:
+            result = process_book_for_ai(book_id, db)
+        job = {"state": "completed", "total_chunks": result["total_chunks"]}
+    except HTTPException as error:
+        job = {"state": "failed", "detail": error.detail}
+    except Exception as error:
+        _log.error("Indexing %s failed (%s)", book_id, type(error).__name__)
+        job = {"state": "failed", "detail": "Chưa tạo được chỉ mục. Kiểm tra mô hình embedding và thử lại."}
+    with _index_lock:
+        _index_jobs[book_id] = job
+
+
+@router.post("/books/{book_id}/index-job", status_code=202)
+def start_index_job(book_id: str, db: Session = Depends(get_db)):
+    book = db.get(models.Book, book_id)
+    if not book or not book.content_url:
+        raise HTTPException(400, "Sách chưa có nội dung để lập chỉ mục.")
+    with _index_lock:
+        if _index_jobs.get(book_id, {}).get("state") in {"queued", "running"}:
+            return _index_jobs[book_id]
+        job = {"state": "queued"}
+        _index_jobs[book_id] = job
+        _index_executor.submit(_run_index_job, book_id)
+        return job
+
+
+@router.get("/books/{book_id}/index-job")
+def get_index_job(book_id: str):
+    with _index_lock:
+        return _index_jobs.get(book_id, {"state": "idle"})
 
 
 @router.post("/books/{book_id}/process-ai")
@@ -164,8 +222,20 @@ def process_book_for_ai(book_id: str, db: Session = Depends(get_db)):
     if not book or not book.content_url:
         raise HTTPException(status_code=400, detail="Sách chưa có URL nội dung.")
 
-    headers = {"User-Agent": "Mozilla/5.0"}
-    response = requests.get(book.content_url, headers=headers)
+    from routers.books import gutenberg_mirror
+
+    mirror = gutenberg_mirror(book.content_url)
+    for candidate in (book.content_url, mirror):
+        if not candidate:
+            continue
+        try:
+            response = requests.get(candidate, timeout=15)
+        except requests.RequestException:
+            continue
+        if response.ok and response.headers.get("content-type", "").startswith("text/html"):
+            break
+    else:
+        raise HTTPException(502, "Chưa tải được nội dung để lập chỉ mục.")
 
     soup = BeautifulSoup(response.text, 'lxml')
     text_content = soup.get_text(separator='\n', strip=True)
@@ -173,11 +243,14 @@ def process_book_for_ai(book_id: str, db: Session = Depends(get_db)):
     text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200, length_function=len)
     chunks = text_splitter.split_text(text_content)
 
+    if not chunks:
+        raise HTTPException(422, "Nội dung sách trống.")
     embeddings = HuggingFaceEmbeddings(model_name="BAAI/bge-base-en-v1.5")
-    db.query(models.BookChunk).filter(models.BookChunk.book_id == book_id).delete()
-    db.commit()
-
     vectors = embeddings.embed_documents(chunks)
+    if len(vectors) != len(chunks):
+        raise HTTPException(502, "Tạo chỉ mục chưa hoàn tất.")
+    db.query(models.Book).filter(models.Book.id == book_id).with_for_update().one_or_none()
+    db.query(models.BookChunk).filter(models.BookChunk.book_id == book_id).delete()
     for idx, (chunk, vector) in enumerate(zip(chunks, vectors)):
         db.add(models.BookChunk(book_id=book_id, chunk_index=idx, content_text=chunk, embedding=vector))
     db.commit()
@@ -221,5 +294,9 @@ def admin_delete_book(book_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Không tìm thấy sách cần xóa.")
 
     db.delete(book)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Sách đang gắn với giao dịch hoặc dữ liệu người đọc.")
     return {"message": f"Đã xóa thành công sách {book_id} khỏi hệ thống."}

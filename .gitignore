@@ -7,3 +7,19 @@ __pycache__/
 *$py.class
 .vscode/
 .idea/
+
+# Local SmartBook materials
+/Kiến trúc hệ thống SmartBook.md
+/smartbook_mobile.rar
+/SmartBook-Thuyet-trinh.pptx
+/smartbook_mobile/SmartBook-Thuyet-trinh.pptx
+/use-case-he-thong-smartbook.png
+/use-case-nghiep-vu-smartbook.png
+
+# Local configuration and signing files
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+key.properties

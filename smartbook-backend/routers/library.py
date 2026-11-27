@@ -13,7 +13,7 @@ router = APIRouter(
 )
 
 
-@router.get("/")
+@router.get("/", response_model=list[schemas.LibraryItemResponse])
 def get_my_library(
         status: Optional[str] = None,
         is_favorite: Optional[bool] = None,
@@ -21,14 +21,29 @@ def get_my_library(
         current_user: models.User = Depends(security.get_current_user)
 ):
     """Lấy danh sách tủ sách của người dùng hiện tại (có hỗ trợ lọc)"""
-    query = db.query(models.Library).filter(models.Library.user_id == current_user.id)
+    query = (
+        db.query(models.Library, models.Book)
+        .join(models.Book, models.Book.id == models.Library.book_id)
+        .filter(models.Library.user_id == current_user.id)
+    )
 
     if status:
         query = query.filter(models.Library.status == status)
     if is_favorite is not None:
         query = query.filter(models.Library.is_favorite == is_favorite)
 
-    return query.all()
+    return [
+        schemas.LibraryItemResponse(
+            id=item.id,
+            user_id=item.user_id,
+            book_id=item.book_id,
+            status=item.status,
+            reading_progress=item.reading_progress,
+            is_favorite=item.is_favorite,
+            book=schemas.BookResponse.model_validate(book),
+        )
+        for item, book in query.all()
+    ]
 
 
 @router.post("/add")

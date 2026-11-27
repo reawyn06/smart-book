@@ -1,7 +1,9 @@
+from pathlib import Path
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 import models
 from database import engine
-from routers import books,auth, users, library, admin, ai
+from routers import admin, admin_workspace, ai, auth, books, library, payments, users
 from fastapi.middleware.cors import CORSMiddleware
 import os
 from fastapi_cache import FastAPICache
@@ -31,6 +33,12 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(books.router)
+app.include_router(payments.router)
 app.include_router(library.router)
 app.include_router(ai.router)
 app.include_router(admin.router)
+app.include_router(admin_workspace.router)
+
+admin_web = Path(__file__).resolve().parent.parent / "smartbook_mobile" / "admin_web"
+if admin_web.is_dir():
+    app.mount("/admin-panel", StaticFiles(directory=admin_web, html=True), name="admin_panel")
